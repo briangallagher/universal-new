@@ -1,0 +1,87 @@
+# syntax=docker/dockerfile:1.4
+# Part 2: Final image (builds and installs mamba-ssm; adds entrypoint)
+ARG PREP_IMAGE
+FROM ${PREP_IMAGE}
+
+LABEL name="universal-final:py312-cuda128-torch280" \
+      summary="Universal CUDA 12.8 Python 3.12 final image with mamba-ssm built" \
+      description="Final image layering on prep: builds and installs mamba-ssm wheel and adds entrypoint."
+
+USER 1001
+WORKDIR /opt/app-root/src
+
+# Build flags for consistent, verbose CUDA extensions
+ENV TORCH_CUDA_VERBOSE_BUILD=1 \
+    MAX_JOBS=1 \
+    CC=gcc \
+    CXX=g++ \
+    CMAKE_GENERATOR=Ninja \
+    CUDACXX=/usr/local/cuda/bin/nvcc \
+    TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0" \
+    CUDA_ARCH_LIST="8.0;8.6;8.9;9.0" \
+    CUDAARCHS="80;86;89;90"
+
+# Build mamba-ssm from source (no-deps; depends on prebuilt causal-conv1d)
+RUN CMAKE_GENERATOR=Ninja CMAKE_BUILD_PARALLEL_LEVEL="1" MAX_JOBS="1" CMAKE_ARGS='-DCMAKE_VERBOSE_MAKEFILE=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=80;86;89;90 -DCMAKE_CUDA_FLAGS:STRING="--ptxas-options=-v -v" -DCMAKE_CXX_FLAGS:STRING="-v"' \
+    echo "[diag] nproc=$(nproc)"; df -h /tmp || true; cmake --version || true; ninja --version || true; which nvcc && nvcc -V || true; which g++ && g++ --version | head -n1 || true; \
+    export PYTORCH_NVCC_FLAGS="-v -lineinfo" FORCE_CUDA=1 TORCH_EXTENSIONS_VERBOSE=1 CUDAARCHS="80;86;89;90"; \
+    printf '%s\n' \
+      '#!/usr/bin/env bash' \
+      'set -euo pipefail' \
+      'build_log=/tmp/pip-mamba-ssm.log' \
+      'mkdir -p /tmp/wheels' \
+      ': > "$build_log"' \
+      'echo "[diag] starting wheel build at: $(date)"' \
+      'TIME_LIMIT_SECS=2700' \
+      'PYTHON_WHEEL_CMD='\''python -m pip wheel --no-cache-dir --no-build-isolation -vv'\''' \
+      '$PYTHON_WHEEL_CMD \' \
+      '  --log "$build_log" \' \
+      '  mamba-ssm==2.2.6.post3 --no-deps -w /tmp/wheels &' \
+      'pid=$!' \
+      'echo "[diag] following pip log at $build_log" >&2' \
+      'stdbuf -oL -eL tail -F "$build_log" >&2 & tail_pid=$!' \
+      'start=$(date +%s)' \
+      'while kill -0 "$pid" 2>/dev/null; do' \
+      '  now=$(date +%s)' \
+      '  elapsed=$(( now - start ))' \
+      '  minute=$(( elapsed / 60 ))' \
+      '  echo "[heartbeat] $(date): elapsed=${elapsed}s (minute=${minute})"' \
+      '  echo "[heartbeat] $(date): elapsed=${elapsed}s (minute=${minute})" >&2' \
+      '  echo "[heartbeat] ps snapshot:" >&2' \
+      '  ps -o pid,pgid,stat,etime,pcpu,pmem,comm,args -p "$pid" || true' \
+      '  echo "[heartbeat] compiled objects so far: $(find /tmp -type f -name "*.o" | wc -l || true)"' \
+      '  echo "[heartbeat] compiled objects so far: $(find /tmp -type f -name "*.o" | wc -l || true)" >&2' \
+      '  df -h /tmp || true' \
+      '  df -h /tmp >&2 || true' \
+      '  if [ "$elapsed" -ge "$TIME_LIMIT_SECS" ]; then' \
+      '    echo "[timeout] wheel build exceeded $(( TIME_LIMIT_SECS / 60 )) minutes; killing...";' \
+      '    pgid=$(ps -o pgid= "$pid" 2>/dev/null | tr -d " " || true);' \
+      '    if [ -n "$pgid" ]; then' \
+      '      echo "[timeout] killing process group ${pgid}";' \
+      '      kill -TERM -"${pgid}" || true; sleep 10; kill -KILL -"${pgid}" || true;' \
+      '    fi' \
+      '    kill "$pid" || true; sleep 10; kill -9 "$pid" || true;' \
+      '    echo "--- pip mamba-ssm log (tail) ---"; tail -n 1000 "$build_log" || true;' \
+      '    exit 1;' \
+      '  fi' \
+      '  sleep 15' \
+      'done' \
+      'wait "$pid"; status=$?' \
+      'kill "$tail_pid" 2>/dev/null || true' \
+      'if [ "$status" -ne 0 ]; then' \
+      '  echo "[fail] wheel build exited with status $status";' \
+      '  echo "--- pip mamba-ssm log (tail) ---"; tail -n 1000 "$build_log" || true;' \
+      '  exit "$status";' \
+      'fi' \
+      > /tmp/build_mamba_wheel.sh && \
+    chmod +x /tmp/build_mamba_wheel.sh && \
+    timeout -k 120s 45m bash /tmp/build_mamba_wheel.sh || (echo '--- pip mamba-ssm log (tail) ---'; tail -n 1000 /tmp/pip-mamba-ssm.log; exit 1) && \
+    python -m pip install --no-cache-dir /tmp/wheels/*.whl && \
+    rm -rf /tmp/wheels && \
+    fix-permissions /opt/app-root -P
+
+# Entrypoint and default CMD (use local file in repo root)
+COPY --chmod=0755 ../entrypoint-universal.sh /usr/local/bin/entrypoint-universal.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint-universal.sh"]
+CMD ["start-notebook.sh"]
+
